@@ -174,6 +174,22 @@ static void test_match_unit(void)
     CHECK(strncmp(snap, "RES_SNAPSHOT|", 13) == 0);
 }
 
+/* 싱글스레드 저장: 부른 자리에서 delayMs만큼 멈추고, 결과는 완료 큐로 받는다 */
+static void test_record_single_thread(void)
+{
+    static RecordStore st;
+    RecordDone done;
+    uint32_t start;
+    record_init(&st, "", 50, false);
+    CHECK(!record_start(&st) && !st.started);
+    start = record_now_ms();
+    CHECK(record_submit(&st, "single", 3, 7));
+    CHECK(record_now_ms() - start >= 45);
+    CHECK(record_take_done(&st, &done) && done.slot == 3 && done.connId == 7 && done.ok);
+    CHECK(!record_take_done(&st, &done));
+    record_stop(&st);
+}
+
 static void test_protocol_unit(void)
 {
     char out[NAME_LEN];
@@ -204,15 +220,80 @@ static void enter(int idx, const char *name, uint16_t port)
     CHECK(clients[idx].udpReady);
 }
 
+/* 서버를 돌리며 raw 연결에서 한 줄을 받는다 */
+static bool raw_line(RoomClient *raw, char *out, size_t size)
+{
+    for (int i = 0; i < 300; ++i) {
+        int r = tcp_read_line(raw->fd, &raw->recvBuf, out, size);
+        if (r != 0) {
+            return r > 0;
+        }
+        pump(1, 0);
+    }
+    return false;
+}
+
+/* 3주차 부하 도구(tools/idle_tcp_clients.py)와 같은 순서:
+ * 접속 → CONNECTED, ROOMS 두 줄 → DEMO_SAVE → (저장하는 동안 서버 루프가 멈춤) → OK\tSAVE */
+static void test_lab_tool(uint16_t port)
+{
+    static RoomClient raw;
+    char line[TCP_LINE_MAX];
+    uint32_t start;
+
+    room_client_init(&raw);
+    CHECK(room_client_connect(&raw, "127.0.0.1", port));
+    CHECK(raw_line(&raw, line, sizeof(line)) && strncmp(line, "CONNECTED\t", 10) == 0);
+    CHECK(raw_line(&raw, line, sizeof(line)) && strcmp(line, "ROOMS\t0") == 0);
+    CHECK(room_server_client_count(&server) == 1 && room_server_entered_count(&server) == 0);
+
+    CHECK(server.records.started); /* 저장 스레드가 돌고 있다 */
+
+    /* DEMO_SAVE 두 번을 한꺼번에 보낸다: 첫 번째는 저장 스레드로 가고, 두 번째는 앞의 저장이
+     * 끝나지 않았으므로 SAVE_BUSY. 저장(120ms)하는 동안에도 서버 갱신 한 번은 짧게 끝나야 한다. */
+    CHECK(tcp_queue(&raw.sendBuf, "DEMO_SAVE") == 0 && tcp_queue(&raw.sendBuf, "DEMO_SAVE") == 0 &&
+          tcp_flush(raw.fd, &raw.sendBuf) == 0);
+    start = record_now_ms();
+    {
+        struct timespec ts = {0, 1000000};
+        int worst = 0;
+        bool busy = false;
+        bool ok = false;
+        for (int i = 0; i < 1000 && !ok; ++i) {
+            uint32_t t0 = record_now_ms();
+            int r;
+            room_server_update(&server, now_ms);
+            if ((int)(record_now_ms() - t0) > worst) {
+                worst = (int)(record_now_ms() - t0);
+            }
+            while ((r = tcp_read_line(raw.fd, &raw.recvBuf, line, sizeof(line))) > 0) {
+                busy = busy || strcmp(line, LAB_SAVE_BUSY) == 0;
+                ok = ok || strcmp(line, LAB_SAVE_OK) == 0;
+            }
+            nanosleep(&ts, NULL);
+        }
+        CHECK(busy && ok);
+        CHECK(record_now_ms() - start >= 110);
+        CHECK(worst < 60);
+        CHECK(server.savedCount == 1 && server.lastSaveMs >= 110);
+    }
+
+    room_client_disconnect(&raw);
+    pump(5, 0);
+    CHECK(room_server_client_count(&server) == 0);
+}
+
 static void test_network(void)
 {
     uint16_t port = (uint16_t)(20000 + getpid() % 20000);
+    record_init(&server.records, "", 120, true); /* 파일 없이 저장 1번 120ms, 저장 스레드 사용 */
     CHECK(room_server_start(&server, port));
     for (int i = 0; i < 3; ++i) {
         room_client_init(&clients[i]);
         clients[i].onGameMessage = on_game;
         clients[i].gameContext = (void *)(long)i;
     }
+    test_lab_tool(port);
 
     /* 빈 이름 */
     CHECK(room_client_connect(&clients[2], "127.0.0.1", port));
@@ -318,6 +399,7 @@ static void test_network(void)
 int main(void)
 {
     test_protocol_unit();
+    test_record_single_thread();
     test_match_unit();
     test_network();
     if (failures == 0) {

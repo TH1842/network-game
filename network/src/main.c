@@ -5,6 +5,7 @@
 #include "ui.h"
 
 #include <arpa/inet.h>
+#include <sys/resource.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +53,41 @@ static void usage(const char *program)
     printf("Usage: %s [--server | --client] [--ip=IPv4]\n", program);
     printf("Default: client, --ip > TCP_ROOM_HOST > 127.0.0.1. Port: TCP_ROOM_PORT or %d.\n", ROOM_PORT);
     printf("Server: matchmaking + game server. Client: Mirror Arena game.\n");
+}
+
+/* 기록 저장 1번에 걸리게 할 시간. SAVE_DELAY_MS 환경 변수(0~10000)로 바꿀 수 있다. */
+static int read_save_delay(void)
+{
+    const char *text = getenv("SAVE_DELAY_MS");
+    int delay;
+    if (text != NULL && parse_int(text, &delay) && delay >= 0 && delay <= 10000) {
+        return delay;
+    }
+    return SAVE_DELAY_DEFAULT_MS;
+}
+
+/* 저장 스레드 사용 여부. 기본은 사용, SAVE_THREAD=0이면 예전처럼 메인 스레드에서 저장한다 (비교 실험용). */
+static bool read_save_thread(void)
+{
+    const char *text = getenv("SAVE_THREAD");
+    return !(text != NULL && strcmp(text, "0") == 0);
+}
+
+/* 접속자 MAX_CLIENTS명 + 리스닝·UDP·epoll·X11 소켓을 열 수 있게 프로세스의 파일 개수 제한을 올린다.
+ * 기본 제한이 1024인 환경이 많아 그대로 두면 1000명 근처에서 accept가 실패한다. */
+static void raise_fd_limit(void)
+{
+    struct rlimit lim;
+    rlim_t want = (rlim_t)MAX_CLIENTS + 64;
+    if (getrlimit(RLIMIT_NOFILE, &lim) != 0 || lim.rlim_cur >= want) {
+        return;
+    }
+    lim.rlim_cur = (lim.rlim_max == RLIM_INFINITY || lim.rlim_max >= want) ? want : lim.rlim_max;
+    setrlimit(RLIMIT_NOFILE, &lim);
+    if (lim.rlim_cur < want) {
+        fprintf(stderr, "warning: open file limit is %lu; run 'ulimit -n %lu' before the server.\n",
+                (unsigned long)lim.rlim_cur, (unsigned long)want);
+    }
 }
 
 static void set_log(App *app, const char *text)
@@ -620,9 +656,17 @@ static void render_server(App *app)
     int row = 0;
     snprintf(text, sizeof(text), "SERVER LISTENING ON PORT %u", (unsigned)app->port);
     font_draw(r, text, 40, 40, 3, UI_YELLOW);
-    snprintf(text, sizeof(text), "CLIENTS: %d / %d", room_server_client_count(s), MAX_CLIENTS);
+    snprintf(text, sizeof(text), "CLIENTS: %d / %d  (LOBBY %d)", room_server_client_count(s), MAX_CLIENTS,
+             room_server_entered_count(s));
     font_draw(r, text, 40, 90, 2, UI_WHITE);
-    font_draw(r, "ROOMS", 40, 130, 2, UI_GRAY);
+    /* 3주차 측정값: 루프 간격이 길어지면 그만큼 모든 경기가 멈춘다 */
+    snprintf(text, sizeof(text), "LOOP GAP MAX %d MS (1S)   EPOLL FDS %d   EVENTS %d", s->gapShownMs,
+             s->epollFdCount, s->lastEventCount);
+    font_draw(r, text, 40, 120, 2, s->gapShownMs > 100 ? UI_RED : UI_GRAY);
+    snprintf(text, sizeof(text), "SAVES %d (LAST %d MS, QUEUED %d)   %s", s->savedCount, s->lastSaveMs,
+             s->saveQueued, s->records.started ? "SAVE THREAD" : "SINGLE THREAD");
+    font_draw(r, text, 40, 142, 2, UI_GRAY);
+    font_draw(r, "ROOMS", 40, 174, 2, UI_GRAY);
     for (int i = 0; i < MAX_ROOMS; ++i) {
         const Room *room = &s->rooms[i];
         if (room->roomId < 0) {
@@ -630,7 +674,7 @@ static void render_server(App *app)
         }
         snprintf(text, sizeof(text), "#%d %-16s %-6s %d/%d %s", room->roomId, room->name, game_mode_label(room->mode),
                  room->playerCount, room->maxPlayers, room_state_name(room->state));
-        font_draw(r, text, 40, 160 + row * 28, 2, UI_WHITE);
+        font_draw(r, text, 40, 202 + row * 28, 2, UI_WHITE);
         ++row;
     }
     font_draw(r, "ESC: STOP SERVER", 40, GAME_HEIGHT - 40, 2, UI_GRAY);
@@ -701,11 +745,17 @@ static bool init_app(App *app)
         return false;
     }
     if (app->isServer) {
+        /* 3주차: 경기가 끝날 때와 DEMO_SAVE 요청마다 기록을 남긴다 (run.sh가 프로젝트 폴더에서 실행) */
+        record_init(&app->server.records, "game_records.txt", read_save_delay(), read_save_thread());
+        app->server.statLog = true;
+        raise_fd_limit();
         if (!room_server_start(&app->server, app->port)) {
             fprintf(stderr, "Cannot listen on port %u.\n", (unsigned)app->port);
             return false;
         }
-        printf("Mode: SERVER | listening on port %u\n", (unsigned)app->port);
+        printf("Mode: SERVER | listening on port %u | max clients %d | save delay %d ms (SAVE_DELAY_MS) | %s\n",
+               (unsigned)app->port, MAX_CLIENTS, app->server.records.delayMs,
+               app->server.records.started ? "save thread (SAVE_THREAD=0 to disable)" : "single-thread save");
     } else {
         room_client_init(&app->client);
         app->client.onGameMessage = game_on_message;

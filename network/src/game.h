@@ -100,6 +100,10 @@ typedef struct Game {
     uint32_t localBlinkMs;
     Vec2 marker;                   /* 클릭 지점 표시 */
     uint32_t markerMs;
+    /* 3주차 측정: 스냅샷 도착 간격 (정상 50ms, 서버가 멈추면 길어진다) */
+    uint32_t gapWindowStartMs;
+    int gapWindowMaxMs;            /* 이번 1초 동안 가장 긴 간격 */
+    int gapShownMs;                /* 지난 1초의 값 (화면 표시) */
 } Game;
 
 void game_init(Game *game, GameMode mode, int myId);

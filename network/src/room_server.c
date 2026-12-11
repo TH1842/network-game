@@ -192,13 +192,44 @@ static void cancel_countdown(Room *room)
 
 /* ---------- 공개 함수 ---------- */
 
+/* epoll 이벤트에 붙여 두는 표시: 어떤 소켓에서 생긴 이벤트인지 바로 알 수 있다.
+ * 하위 32비트 = 종류(0 리스닝, 1 UDP, 2 + i = 접속자 슬롯 i), 상위 32비트 = 소켓 번호 */
+#define TAG_LISTEN 0u
+#define TAG_UDP 1u
+#define TAG_CLIENT 2u
+
+static bool watch_fd(RoomServer *server, int fd, uint32_t tag)
+{
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN; /* 레벨 트리거: 읽을 데이터가 남아 있으면 다음 epoll_wait에서도 알려 준다 */
+    ev.data.u64 = ((uint64_t)(uint32_t)fd << 32) | tag;
+    if (epoll_ctl(server->epollFd, EPOLL_CTL_ADD, fd, &ev) != 0) {
+        return false;
+    }
+    server->epollFdCount++;
+    return true;
+}
+
+static void unwatch_fd(RoomServer *server, int fd)
+{
+    if (fd >= 0 && server->epollFd >= 0 && epoll_ctl(server->epollFd, EPOLL_CTL_DEL, fd, NULL) == 0) {
+        server->epollFdCount--;
+    }
+}
+
 bool room_server_start(RoomServer *server, uint16_t port)
 {
     struct sockaddr_in addr;
     int yes = 1;
+    RecordStore records = server->records; /* 미리 정한 기록 설정과 출력 여부는 유지한다 */
+    bool statLog = server->statLog;
     memset(server, 0, sizeof(*server));
+    record_init(&server->records, records.path, records.delayMs, records.useThread);
+    server->statLog = statLog;
     server->listenFd = -1;
     server->udpFd = -1;
+    server->epollFd = -1;
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         server->clients[i].fd = -1;
     }
@@ -217,13 +248,27 @@ bool room_server_start(RoomServer *server, uint16_t port)
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 16) != 0 || tcp_nonblocking(fd) != 0) {
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, SOMAXCONN) != 0 || tcp_nonblocking(fd) != 0) {
         tcp_close(fd);
         return false;
     }
     server->listenFd = fd;
     server->udpFd = udp_open(port); /* 실패해도 TCP로 스냅샷을 보내며 계속 동작한다 */
+
+    /* epoll 인스턴스를 만들고 리스닝·UDP 소켓을 한 번만 등록한다 */
+    server->epollFd = epoll_create(EPOLL_EVENTS);
+    if (server->epollFd < 0 || !watch_fd(server, server->listenFd, TAG_LISTEN) ||
+        (server->udpFd >= 0 && !watch_fd(server, server->udpFd, TAG_UDP))) {
+        tcp_close(server->epollFd);
+        tcp_close(server->udpFd);
+        tcp_close(server->listenFd);
+        server->epollFd = server->udpFd = server->listenFd = -1;
+        return false;
+    }
     server->rngState = (uint32_t)time(NULL) ^ ((uint32_t)getpid() << 16) ^ 0x9e3779b9u;
+    if (server->records.useThread && !record_start(&server->records)) {
+        fprintf(stderr, "[server] cannot start the save thread; saving on the main thread\n");
+    }
     server->running = true;
     return true;
 }
@@ -281,6 +326,7 @@ static void disconnect(RoomServer *server, ClientSession *s)
     if (s->roomId >= 0) {
         room_server_leave_player(server, s);
     }
+    unwatch_fd(server, s->fd); /* 닫기 전에 epoll 감시 대상에서 뺀다 */
     tcp_close(s->fd);
     memset(s, 0, sizeof(*s));
     s->fd = -1;
@@ -296,6 +342,24 @@ int room_server_client_count(const RoomServer *server)
     return n;
 }
 
+static int room_count(const RoomServer *server)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_ROOMS; ++i) {
+        n += server->rooms[i].roomId >= 0 ? 1 : 0;
+    }
+    return n;
+}
+
+int room_server_entered_count(const RoomServer *server)
+{
+    int n = 0;
+    for (int i = 0; i < MAX_CLIENTS; ++i) {
+        n += server->clients[i].fd >= 0 && server->clients[i].entered ? 1 : 0;
+    }
+    return n;
+}
+
 static void accept_clients(RoomServer *server)
 {
     for (;;) {
@@ -305,21 +369,75 @@ static void accept_clients(RoomServer *server)
             return;
         }
         ClientSession *slot = NULL;
+        int index = -1;
         for (int i = 0; i < MAX_CLIENTS; ++i) {
             if (server->clients[i].fd < 0) {
                 slot = &server->clients[i];
+                index = i;
                 break;
             }
         }
-        if (slot == NULL || tcp_nonblocking(fd) != 0) {
+        /* 자리가 없거나 epoll에 등록하지 못하면 바로 끊는다 */
+        if (slot == NULL || tcp_nonblocking(fd) != 0 || !watch_fd(server, fd, TAG_CLIENT + (uint32_t)index)) {
             tcp_close(fd);
+            server->refusedCount++;
             continue;
         }
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
         memset(slot, 0, sizeof(*slot));
         slot->fd = fd;
         slot->roomId = -1;
+        slot->connId = ++server->nextConnId;
+        /* 접속 인사: 부하 도구는 이 두 줄을 받아야 로비 접속으로 센다 (우리 클라이언트는 무시) */
+        send_line(slot, "%s\t%d", LAB_GREETING, slot->connId);
+        send_line(slot, "%s\t%d", LAB_ROOMS, room_count(server));
     }
+}
+
+/* 경기 기록 저장: 저장 스레드에 맡기고 바로 돌아온다 (응답할 클라이언트는 없다).
+ * 싱글스레드 모드(SAVE_THREAD=0)면 이 자리에서 저장하므로 그동안 모든 방이 멈춘다. */
+static void save_record(RoomServer *server, const char *text)
+{
+    if (!record_submit(&server->records, text, -1, 0)) {
+        fprintf(stderr, "[server] save queue is full; game record dropped\n");
+    }
+}
+
+/* DEMO_SAVE: "1명이 참가한 게임이 끝나 기록을 저장한다"를 흉내 낸다.
+ * 저장 스레드에 맡기고 메인 루프는 바로 다음 일을 한다. 저장이 끝나면 finish_saves()가 OK\tSAVE를 보낸다.
+ * 이 접속의 이전 저장이 아직 안 끝났거나 대기 큐가 가득 차면 ERROR\tSAVE_BUSY (도구는 다시 시도한다). */
+static void handle_demo_save(RoomServer *server, ClientSession *s)
+{
+    char text[64];
+    if (s->savePending) {
+        send_line(s, "%s", LAB_SAVE_BUSY);
+        return;
+    }
+    snprintf(text, sizeof(text), "DEMO_SAVE connection %d", s->connId);
+    s->savePending = true;
+    if (!record_submit(&server->records, text, (int)(s - server->clients), s->connId)) {
+        s->savePending = false;
+        send_line(s, "%s", LAB_SAVE_BUSY);
+    }
+}
+
+/* 저장 스레드가 끝낸 DEMO_SAVE에 응답한다. 그사이 끊긴 접속(슬롯 재사용 포함)이면 버린다. */
+static void finish_saves(RoomServer *server)
+{
+    RecordDone done;
+    while (record_take_done(&server->records, &done)) {
+        ClientSession *s;
+        if (done.slot < 0 || done.slot >= MAX_CLIENTS) {
+            continue;
+        }
+        s = &server->clients[done.slot];
+        if (s->fd < 0 || s->connId != done.connId || !s->savePending) {
+            continue;
+        }
+        s->savePending = false;
+        send_line(s, "%s", done.ok ? LAB_SAVE_OK : LAB_SAVE_FAILED);
+    }
+    record_stats(&server->records, &server->savedCount, NULL, &server->lastSaveMs, &server->saveQueued);
 }
 
 static void end_match(RoomServer *server, Room *room)
@@ -350,6 +468,11 @@ static void end_match(RoomServer *server, Room *room)
                                  p->deaths);
     }
     broadcast_raw(room, line);
+    {
+        char text[TCP_LINE_MAX + 64];
+        snprintf(text, sizeof(text), "room %d (%s) %s", room->roomId, room->name, line);
+        save_record(server, text);
+    }
     room->state = ROOM_WAITING;
     for (int i = 0; i < room->playerCount; ++i) {
         room->players[i]->ready = false;
@@ -424,24 +547,86 @@ static void update_room(RoomServer *server, Room *room, uint32_t nowMs)
     }
 }
 
+/* 갱신 간격(= 서버 루프가 한 바퀴 도는 데 걸린 시간)을 재고 STAT_LOG_MS마다 터미널에 찍는다.
+ * 정상이면 5~20ms 정도이고, 저장이나 CPU 부족으로 루프가 막히면 그만큼 길어진다. */
+static void measure_loop(RoomServer *server, uint32_t nowMs)
+{
+    if (server->hasLastUpdate) {
+        int gap = (int)(nowMs - server->lastUpdateMs);
+        if (gap > server->gapWindowMaxMs) {
+            server->gapWindowMaxMs = gap;
+        }
+        if (gap > server->gapLogMaxMs) {
+            server->gapLogMaxMs = gap;
+        }
+    } else {
+        server->hasLastUpdate = true;
+        server->gapWindowStartMs = nowMs;
+        server->nextStatLogMs = nowMs + STAT_LOG_MS;
+    }
+    server->lastUpdateMs = nowMs;
+    if ((int32_t)(nowMs - server->gapWindowStartMs) >= 1000) {
+        server->gapShownMs = server->gapWindowMaxMs;
+        server->gapWindowMaxMs = 0;
+        server->gapWindowStartMs = nowMs;
+    }
+    if ((int32_t)(nowMs - server->nextStatLogMs) >= 0) {
+        int playing = 0;
+        for (int i = 0; i < MAX_ROOMS; ++i) {
+            playing += server->rooms[i].roomId >= 0 && server->rooms[i].state == ROOM_PLAYING ? 1 : 0;
+        }
+        if (server->statLog) {
+            printf("[server] clients %d (lobby %d) | playing rooms %d | epoll fds %d | max loop gap %d ms | "
+                   "saves %d (last %d ms, queued %d, %s) | refused %d\n",
+                   room_server_client_count(server), room_server_entered_count(server), playing,
+                   server->epollFdCount, server->gapLogMaxMs, server->savedCount, server->lastSaveMs,
+                   server->saveQueued, server->records.started ? "save thread" : "single thread",
+                   server->refusedCount);
+            fflush(stdout);
+        }
+        server->gapLogMaxMs = 0;
+        server->nextStatLogMs = nowMs + STAT_LOG_MS;
+    }
+}
+
 /* 접속 수락 → 요청 처리 → 방 갱신 → 응답 전송 */
 void room_server_update(RoomServer *server, uint32_t nowMs)
 {
     char line[TCP_LINE_MAX];
+    int count;
     if (!server->running) {
         return;
     }
     server->nowMs = nowMs;
-    accept_clients(server);
-    receive_udp(server);
-    for (int i = 0; i < MAX_CLIENTS; ++i) {
-        ClientSession *s = &server->clients[i];
-        int r = 0;
-        while (s->fd >= 0 && !s->closing && (r = tcp_read_line(s->fd, &s->recvBuf, line, sizeof(line))) > 0) {
-            handle_request(server, s, line);
-        }
-        if (s->fd >= 0 && r < 0) {
-            disconnect(server, s);
+    measure_loop(server, nowMs);
+
+    /* epoll: 등록해 둔 소켓 중 이벤트가 생긴 것만 운영체제가 모아서 돌려준다 (timeout 0 = 기다리지 않음).
+     * 로비에 1000명이 있어도 조용한 접속자는 넘기지도 훑지도 않는다. */
+    count = epoll_wait(server->epollFd, server->events, EPOLL_EVENTS, 0);
+    if (count < 0) {
+        count = 0; /* EINTR 등: 이번 갱신은 건너뛰고 다음에 다시 받는다 (레벨 트리거라 잃지 않는다) */
+    }
+    server->lastEventCount = count;
+    for (int e = 0; e < count; ++e) {
+        uint32_t tag = (uint32_t)(server->events[e].data.u64 & 0xffffffffu);
+        int fd = (int)(server->events[e].data.u64 >> 32);
+        if (tag == TAG_LISTEN) {
+            accept_clients(server);
+        } else if (tag == TAG_UDP) {
+            receive_udp(server);
+        } else if (tag - TAG_CLIENT < (uint32_t)MAX_CLIENTS) {
+            ClientSession *s = &server->clients[tag - TAG_CLIENT];
+            int r = 0;
+            /* 같은 묶음 안에서 끊기고 슬롯이 다시 쓰였을 수 있으므로 소켓 번호를 확인한다 */
+            if (s->fd != fd) {
+                continue;
+            }
+            while (s->fd >= 0 && !s->closing && (r = tcp_read_line(s->fd, &s->recvBuf, line, sizeof(line))) > 0) {
+                handle_request(server, s, line);
+            }
+            if (s->fd >= 0 && r < 0) {
+                disconnect(server, s);
+            }
         }
     }
     for (int i = 0; i < MAX_ROOMS; ++i) {
@@ -449,6 +634,7 @@ void room_server_update(RoomServer *server, uint32_t nowMs)
             update_room(server, &server->rooms[i], nowMs);
         }
     }
+    finish_saves(server); /* 저장 스레드가 끝낸 저장에 응답 (이번 갱신의 송신에 함께 실린다) */
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         ClientSession *s = &server->clients[i];
         if (s->fd >= 0 && (s->closing || tcp_flush(s->fd, &s->sendBuf) != 0)) {
@@ -459,6 +645,7 @@ void room_server_update(RoomServer *server, uint32_t nowMs)
 
 void room_server_stop(RoomServer *server)
 {
+    record_stop(&server->records); /* 남은 기록을 마저 저장하고 저장 스레드를 끝낸다 */
     for (int i = 0; i < MAX_CLIENTS; ++i) {
         if (server->clients[i].fd >= 0) {
             tcp_flush(server->clients[i].fd, &server->clients[i].sendBuf);
@@ -468,8 +655,11 @@ void room_server_stop(RoomServer *server)
     }
     tcp_close(server->listenFd);
     tcp_close(server->udpFd);
+    tcp_close(server->epollFd); /* epoll 인스턴스도 파일이므로 close로 닫는다 */
     server->listenFd = -1;
     server->udpFd = -1;
+    server->epollFd = -1;
+    server->epollFdCount = 0;
     server->running = false;
 }
 
@@ -641,6 +831,11 @@ static void handle_request(RoomServer *server, ClientSession *s, char *line)
     bool inLobby = s->entered && s->roomId < 0;
     bool inRoom = s->entered && room != NULL;
 
+    /* 부하 도구의 저장 요청: 로비 입장 없이 접속만 한 더미도 보낸다 */
+    if (n == 1 && strcmp(f[0], LAB_SAVE_REQUEST) == 0) {
+        handle_demo_save(server, s);
+        return;
+    }
     switch (type) {
     case REQ_ENTER_LOBBY:
         handle_enter(server, s, f, n);

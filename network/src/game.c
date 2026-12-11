@@ -267,6 +267,17 @@ void game_on_message(void *ctx, MsgType type, char **fields, int count)
             return;
         }
         snap.recvMs = now;
+        if (game->snapCount > 0) {
+            int gap = (int)(now - game->snaps[game->snapCount - 1].recvMs);
+            if (gap > game->gapWindowMaxMs) {
+                game->gapWindowMaxMs = gap;
+            }
+        }
+        if (game->gapWindowStartMs == 0 || now - game->gapWindowStartMs >= 1000) {
+            game->gapShownMs = game->gapWindowMaxMs;
+            game->gapWindowMaxMs = 0;
+            game->gapWindowStartMs = now;
+        }
         if (game->snapCount == SNAP_HISTORY) {
             memmove(game->snaps, game->snaps + 1, sizeof(Snapshot) * (SNAP_HISTORY - 1));
             game->snapCount--;
@@ -523,6 +534,17 @@ static void draw_hud(Game *game, SDL_Renderer *r, const RoomClient *client, cons
         }
     }
     font_draw(r, "ESC: LEAVE", GAME_WIDTH - 12 - font_text_width("ESC: LEAVE", 1), GAME_HEIGHT - 14, 1, UI_GRAY);
+    {
+        /* 스냅샷이 끊기지 않고 오는지 (정상 약 50ms). 서버가 막히면 이 값이 커진다 */
+        int gap = game->gapShownMs;
+        int waiting = game->snapCount > 0 ? (int)(nowMs - game->snaps[game->snapCount - 1].recvMs) : 0;
+        if (waiting > gap) {
+            gap = waiting; /* 지금 기다리는 중인 시간도 반영 */
+        }
+        snprintf(text, sizeof(text), "SNAPSHOT GAP %d MS", gap);
+        font_draw(r, text, GAME_WIDTH - 12 - font_text_width(text, 1), GAME_HEIGHT - 28, 1,
+                  gap > 150 ? UI_RED : UI_GRAY);
+    }
 }
 
 void game_draw(Game *game, SDL_Renderer *renderer, const RoomClient *client, uint32_t nowMs)

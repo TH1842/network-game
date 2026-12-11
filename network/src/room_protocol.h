@@ -8,17 +8,29 @@
 
 #define TCP_DELIMITER '\n'
 #define TCP_LINE_MAX 4096      /* 한 줄(메시지) 최대 길이 */
-#define TCP_BUF_SIZE 65536     /* 송신·수신 버퍼 용량 */
+#define TCP_BUF_SIZE 32768     /* 송신·수신 버퍼 용량 (접속 1024명 × 2개 = 64MB) */
 #define NAME_LEN 32
 #define PLAYER_NAME_MAX 12
 #define ROOM_NAME_MAX 16
 #define MAX_ROOMS 8
-#define MAX_CLIENTS 16
+/* 동시 접속 상한: 로비 더미 1000명 + 경기 클라이언트 2명 + 여유. epoll은 FD_SETSIZE(1024) 제한이 없다. */
+#define MAX_CLIENTS 1024
 #define MAX_ROOM_PLAYERS 5
 #define CHARACTER_COUNT 3
 #define ROOM_PORT 7777
 #define MAX_FIELDS 160
 #define UDP_HELLO_INTERVAL_MS 500 /* UDP 등록 요청을 다시 보내는 간격 */
+
+/* 3주차 실습 부하 도구(tools/idle_tcp_clients.py)와 맞춘 메시지. 도구가 정한 형식이라 필드를 탭으로 나눈다.
+ * 우리 클라이언트는 모르는 메시지로 보고 무시한다. */
+#define LAB_GREETING "CONNECTED"         /* 접속 직후 서버가 보내는 1번째 줄: CONNECTED\t접속번호 */
+#define LAB_ROOMS "ROOMS"                /* 2번째 줄: ROOMS\t방 개수 */
+#define LAB_SAVE_REQUEST "DEMO_SAVE"     /* 기록 저장 요청 (로비 입장 없이도 보낼 수 있다) */
+#define LAB_SAVE_OK "OK\tSAVE"
+#define LAB_SAVE_BUSY "ERROR\tSAVE_BUSY" /* 저장 중이라 거절 (저장을 다른 스레드로 옮기면 쓰인다) */
+#define LAB_SAVE_FAILED "ERROR\tSAVE_FAILED"
+#define SAVE_DELAY_DEFAULT_MS 500        /* 기록 저장 1번에 걸리는 시간 (SAVE_DELAY_MS 환경 변수로 변경) */
+#define STAT_LOG_MS 5000                 /* 서버 측정값을 터미널에 찍는 간격 */
 
 typedef enum MsgType {
     REQ_ENTER_LOBBY,
@@ -90,6 +102,7 @@ int tcp_nonblocking(int fd);
 int tcp_queue(TcpBuffer *buf, const char *msg);
 int tcp_flush(int fd, TcpBuffer *buf);
 int tcp_read_line(int fd, TcpBuffer *buf, char *out, size_t out_size);
+bool tcp_has_line(const TcpBuffer *buf);
 void tcp_close(int fd);
 int udp_open(unsigned short port);
 int udp_connect(const char *host, unsigned short port);

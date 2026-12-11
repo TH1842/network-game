@@ -133,6 +133,12 @@ int tcp_read_line(int fd, TcpBuffer *buf, char *out, size_t out_size)
     }
 }
 
+/* 버퍼에 아직 꺼내지 않은 완성된 줄이 있는지 */
+bool tcp_has_line(const TcpBuffer *buf)
+{
+    return buf->length > 0 && memchr(buf->data, TCP_DELIMITER, buf->length) != NULL;
+}
+
 void tcp_close(int fd)
 {
     if (fd >= 0) {
